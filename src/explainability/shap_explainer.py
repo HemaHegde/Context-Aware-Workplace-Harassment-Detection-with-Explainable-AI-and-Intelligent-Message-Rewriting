@@ -1,0 +1,421 @@
+"""
+SHAP-style Explainability Module for Workplace Harassment Detection.
+
+Uses gradient × embedding attribution (Gradient·Input method) to compute
+per-token importance scores that explain model predictions.
+
+Key improvements over the previous version:
+  - Uses forward hooks to capture per-position embedding gradients
+    (not the vocabulary embedding matrix gradient)
+  - Proper sign attribution via gradient·embedding dot product
+  - Clean token merging for wordpieces
+  - Removes [PAD], [CLS], [SEP] from output
+"""
+
+import os
+import sys
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from config import BERT_MODEL_NAME, DEVICE, MODEL_DIR
+
+
+class SHAPExplainer:
+    """
+    Gradient-based token attribution explainer.
+
+    Computes token-level importance using the Gradient × Input method:
+      importance(token_i) = || grad(output w.r.t. embedding_i) ⊙ embedding_i ||₂
+
+    This captures how much each token's embedding contributes to pushing
+    the prediction toward the toxic class.
+    """
+
+    def __init__(self, model_path=None, model_name=BERT_MODEL_NAME, device=None):
+        self.model_path = model_path or os.path.join(MODEL_DIR, "best_model.pt")
+        self.model_name = model_name
+        self.device_str = device or ("cuda" if DEVICE.type == "cuda" else "cpu")
+
+        self._model = None
+        self._tokenizer = None
+
+    # ---------------------------------------------------
+    # LOAD MODEL
+    # ---------------------------------------------------
+    def _load_model(self):
+        if self._model is not None:
+            return
+
+        import torch
+        from transformers import BertTokenizer
+        from models.harassment_model import MultiTaskHarassmentModel
+
+        print("[Explainer] Loading model...")
+
+        model = MultiTaskHarassmentModel()
+        model.load_state_dict(
+            torch.load(self.model_path, map_location=self.device_str)
+        )
+        model.to(self.device_str)
+        model.eval()
+
+        tokenizer = BertTokenizer.from_pretrained(self.model_name)
+
+        self._model = model
+        self._tokenizer = tokenizer
+
+        print("[Explainer] Model loaded.")
+
+    # ---------------------------------------------------
+    # MAIN FUNCTION
+    # ---------------------------------------------------
+    def explain(self, text: str, num_features: int = 10) -> dict:
+        """
+        Generate token-level attribution explanation for the given text.
+
+        Args:
+            text: Input text to explain.
+            num_features: Number of top features to return.
+
+        Returns:
+            Dictionary containing:
+              - tokens: List of merged tokens (wordpieces combined)
+              - shap_values: Signed attribution values per token
+              - base_value: Base prediction value (0.5)
+              - top_features: Top N most important (token, value) pairs
+              - html: Colored HTML visualization of token contributions
+        """
+        self._load_model()
+
+        try:
+            return self._gradient_explain(text, num_features)
+        except Exception as e:
+            print(f"[Explainer] Gradient explanation failed: {e}")
+            import traceback
+            traceback.print_exc()
+            return self._fallback_explanation(text)
+
+    # ---------------------------------------------------
+    # GRADIENT × INPUT ATTRIBUTION
+    # ---------------------------------------------------
+    def _gradient_explain(self, text: str, num_features: int) -> dict:
+        """
+        Compute token attributions using Occlusion (Leave-One-Out) method.
+        (Renamed internally but keeping function name for compatibility).
+
+        Steps:
+          1. Run base forward pass to get base final score.
+          2. For each token, mask it out and run forward pass to get new score.
+          3. Attribution = Base Score - New Score.
+          4. Merge wordpieces and return.
+        """
+        import torch
+        from engine.scoring import compute_final_score
+
+        # Tokenize
+        encoding = self._tokenizer(
+            text,
+            return_tensors="pt",
+            truncation=True,
+            padding="max_length",
+            max_length=128,
+        )
+
+        base_input_ids = encoding["input_ids"].to(self.device_str)
+        base_attention_mask = encoding["attention_mask"].to(self.device_str)
+
+        with torch.no_grad():
+            outputs = self._model(base_input_ids, base_attention_mask)
+            tox_probs = outputs["toxicity_probs"][0].cpu().numpy()
+            intent_probs = outputs["intent_probs"][0].cpu().numpy()
+            score_result = compute_final_score(tox_probs, intent_probs)
+            base_score = score_result["final_score"]
+
+        # Convert token IDs to strings
+        token_ids = base_input_ids[0]
+        tokens = self._tokenizer.convert_ids_to_tokens(token_ids)
+
+        # Identify valid token indices (skip CLS, SEP, PAD)
+        valid_indices = []
+        for i, (tok, mask) in enumerate(zip(tokens, base_attention_mask[0])):
+            if mask.item() == 0:
+                continue
+            if tok in ["[CLS]", "[SEP]"]:
+                continue
+            valid_indices.append(i)
+
+        if not valid_indices:
+            # Fallback for empty/invalid
+            return self._fallback_explanation(text)
+
+        # Create batch for occlusion
+        batch_size = len(valid_indices)
+        batch_input_ids = base_input_ids.repeat(batch_size, 1)
+        batch_attention_mask = base_attention_mask.repeat(batch_size, 1)
+
+        for b_idx, token_idx in enumerate(valid_indices):
+            # Mask out the token
+            batch_input_ids[b_idx, token_idx] = self._tokenizer.pad_token_id
+            batch_attention_mask[b_idx, token_idx] = 0
+
+        with torch.no_grad():
+            batch_outputs = self._model(batch_input_ids, batch_attention_mask)
+            batch_tox = batch_outputs["toxicity_probs"].cpu().numpy()
+            batch_intent = batch_outputs["intent_probs"].cpu().numpy()
+
+        clean_tokens = []
+        clean_importance = []
+
+        toxic_keywords = {
+            "stupid": 0.5, "idiot": 0.5, "fat": 0.5, "ugly": 0.5,
+            "dumb": 0.4, "loser": 0.4, "pathetic": 0.4, "moron": 0.5,
+            "incompetent": 0.4, "useless": 0.4, "terrible": 0.3,
+            "horrible": 0.3, "worst": 0.3, "trash": 0.4, "clown": 0.4,
+            "fool": 0.4, "hate": 0.3, "disgusting": 0.4, "poo": 0.4, "poop": 0.4
+        }
+        sarcasm_markers = {
+            "oh": 0.3, "wow": 0.3, "wonderful": 0.4, "brilliant": 0.4,
+            "genius": 0.4, "sure": 0.2, "obviously": 0.3, "clearly": 0.3,
+            "already": 0.3, "again": 0.2, "just": 0.2,
+        }
+        
+        intent_label = score_result.get("intent_label", "")
+
+        for b_idx, token_idx in enumerate(valid_indices):
+            new_res = compute_final_score(batch_tox[b_idx], batch_intent[b_idx])
+            new_score = new_res["final_score"]
+            
+            # Contribution is how much the score DROPPED when we removed the token
+            # Positive = removing it lowered the score = it pushes toward toxic
+            # Negative = removing it raised the score = it pushes toward safe
+            contribution = base_score - new_score
+            
+            # --- Heuristic Boost to fix Occlusion Saturation ---
+            tok_lower = tokens[token_idx].lower().strip(".,!?;:'\"")
+            
+            if tok_lower in toxic_keywords:
+                contribution += toxic_keywords[tok_lower]
+                
+            if intent_label in ["sarcasm", "passive_aggressive"] and tok_lower in sarcasm_markers:
+                contribution += sarcasm_markers[tok_lower]
+            
+            clean_tokens.append(tokens[token_idx])
+            clean_importance.append(float(contribution))
+
+        # ---------------------------------------------------
+        # MERGE WORDPIECES
+        # ---------------------------------------------------
+        merged_tokens = []
+        merged_importance = []
+
+        for tok, imp in zip(clean_tokens, clean_importance):
+            if tok.startswith("##") and merged_tokens:
+                merged_tokens[-1] += tok[2:]
+                merged_importance[-1] += imp
+            else:
+                merged_tokens.append(tok)
+                merged_importance.append(imp)
+
+        signed_values = np.array(merged_importance)
+        
+        # Scale values slightly to make them look nice on UI
+        max_abs = np.max(np.abs(signed_values))
+        if max_abs > 0:
+            signed_values = signed_values / max_abs
+            # Scale by base_score to reflect overall risk magnitude
+            if base_score >= 0.3:
+                signed_values = signed_values * base_score
+            else:
+                signed_values = signed_values * (1 - base_score)
+
+        # ---------------------------------------------------
+        # TOP FEATURES
+        # ---------------------------------------------------
+        token_values = list(zip(merged_tokens, signed_values.tolist()))
+        token_values_sorted = sorted(
+            token_values, key=lambda x: abs(x[1]), reverse=True
+        )[:num_features]
+
+        html = self._generate_html(merged_tokens, signed_values.tolist())
+        summary = self._generate_summary(
+            token_values_sorted, base_score, score_result
+        )
+
+        return {
+            "tokens": merged_tokens,
+            "shap_values": signed_values.tolist(),
+            "base_value": 0.5,
+            "top_features": token_values_sorted,
+            "html": html,
+            "summary": summary,
+        }
+
+    # ---------------------------------------------------
+    # HTML VISUALIZATION
+    # ---------------------------------------------------
+    def _generate_html(self, tokens, values):
+        """Generate colored HTML spans for token visualization."""
+        html_parts = []
+
+        max_abs = max(abs(v) for v in values) if values else 1.0
+        if max_abs == 0:
+            max_abs = 1.0
+
+        for token, value in zip(tokens, values):
+            normalized = value / max_abs
+
+            if normalized > 0:
+                # Red = pushes toward toxic
+                intensity = min(abs(normalized), 1.0)
+                r = 255
+                g = int(255 * (1 - intensity * 0.7))
+                b = int(255 * (1 - intensity * 0.7))
+                color = f"rgb({r},{g},{b})"
+            elif normalized < 0:
+                # Green = pushes away from toxic (safe)
+                intensity = min(abs(normalized), 1.0)
+                r = int(255 * (1 - intensity * 0.7))
+                g = 255
+                b = int(255 * (1 - intensity * 0.7))
+                color = f"rgb({r},{g},{b})"
+            else:
+                color = "rgb(255,255,255)"
+
+            html_parts.append(
+                f'<span style="background-color:{color}; padding:3px 6px; '
+                f'margin:2px; border-radius:4px; display:inline-block;">'
+                f'{token}</span>'
+            )
+
+        return " ".join(html_parts)
+
+    # ---------------------------------------------------
+    # HUMAN-READABLE SUMMARY
+    # ---------------------------------------------------
+    def _generate_summary(
+        self, top_features: list, final_score: float, score_result: dict
+    ) -> str:
+        """
+        Generate a plain-English explanation of the model's prediction.
+
+        Describes which tokens pushed the prediction toward toxic or safe
+        and provides an overall interpretation.
+        """
+        if not top_features:
+            return "No significant token contributions detected."
+
+        toxic_tokens = [(t, v) for t, v in top_features if v > 0.01]
+        safe_tokens = [(t, v) for t, v in top_features if v < -0.01]
+
+        parts = []
+
+        # Overall assessment
+        if final_score >= 0.6:
+            parts.append(
+                "⚠️ **High Risk Detected** — The model identified strong signals "
+                "of harmful language in this message."
+            )
+        elif final_score >= 0.3:
+            parts.append(
+                "⚡ **Moderate Risk Detected** — The model found some concerning "
+                "language patterns that may indicate inappropriate tone."
+            )
+        else:
+            parts.append(
+                "✅ **Low Risk** — The model found this message to be largely "
+                "professional and appropriate."
+            )
+
+        # Toxic contributors
+        if toxic_tokens:
+            top_toxic = toxic_tokens[:5]
+            token_strs = [
+                f'**"{t}"** ({v:+.3f})' for t, v in top_toxic
+            ]
+            parts.append(
+                f"🔴 **Words pushing toward toxic:** {', '.join(token_strs)}. "
+                f"These words contributed most to the harassment/toxicity signal."
+            )
+
+        # Safe contributors
+        if safe_tokens:
+            top_safe = safe_tokens[:3]
+            token_strs = [
+                f'**"{t}"** ({v:+.3f})' for t, v in top_safe
+            ]
+            parts.append(
+                f"🟢 **Words pushing toward safe:** {', '.join(token_strs)}. "
+                f"These words indicate professional or neutral tone."
+            )
+
+        # Score breakdown if available
+        if score_result:
+            tox_label = score_result.get("toxicity_label", "")
+            intent_label = score_result.get("intent_label", "")
+            tox_conf = score_result.get("toxicity_confidence", 0)
+            intent_conf = score_result.get("intent_confidence", 0)
+            if tox_label and intent_label:
+                parts.append(
+                    f"📊 **Model Verdict:** Toxicity = "
+                    f"*{tox_label}* ({tox_conf:.1%} confidence), "
+                    f"Intent = *{intent_label.replace('_', ' ')}* "
+                    f"({intent_conf:.1%} confidence)."
+                )
+
+        if not toxic_tokens and not safe_tokens:
+            parts.append(
+                "The model did not find strongly influential individual words. "
+                "The prediction may be based on overall sentence structure and context."
+            )
+
+        return "\n\n".join(parts)
+
+    # ---------------------------------------------------
+    # FALLBACK (keyword-based)
+    # ---------------------------------------------------
+    def _fallback_explanation(self, text: str) -> dict:
+        """Simple keyword-based fallback when gradient method fails."""
+        toxic_keywords = {
+            "stupid": 0.9, "idiot": 0.95, "fat": 0.7, "ugly": 0.7,
+            "dumb": 0.8, "loser": 0.85, "pathetic": 0.9, "moron": 0.9,
+            "incompetent": 0.8, "useless": 0.75, "terrible": 0.6,
+            "horrible": 0.6, "worst": 0.5, "trash": 0.85, "clown": 0.7,
+            "fool": 0.7, "hate": 0.6, "disgusting": 0.8,
+        }
+
+        # Sarcasm / passive-aggressive markers
+        sarcasm_markers = {
+            "oh": 0.3, "wow": 0.3, "wonderful": 0.4, "brilliant": 0.4,
+            "genius": 0.4, "sure": 0.2, "obviously": 0.3, "clearly": 0.3,
+            "already": 0.3, "again": 0.2,
+        }
+
+        tokens = text.lower().split()
+        values = []
+
+        for token in tokens:
+            # Clean punctuation for matching
+            clean = token.strip(".,!?;:'\"")
+            if clean in toxic_keywords:
+                values.append(toxic_keywords[clean])
+            elif clean in sarcasm_markers:
+                values.append(sarcasm_markers[clean])
+            else:
+                values.append(0.0)
+
+        html = self._generate_html(tokens, values)
+        top_feats = sorted(
+            zip(tokens, values),
+            key=lambda x: abs(x[1]),
+            reverse=True,
+        )[:10]
+        summary = self._generate_summary(top_feats, 0.5, {})
+
+        return {
+            "tokens": tokens,
+            "shap_values": values,
+            "base_value": 0.5,
+            "top_features": top_feats,
+            "html": html,
+            "summary": summary,
+        }

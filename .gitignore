@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+
+# Python virtual environments
+venv/
+.venv/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Large model files
+*.pt
+*.pth
+*.bin
+
+# Environment variables
+.env
