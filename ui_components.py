@@ -114,7 +114,12 @@ def top_features_html(features) -> str:
         return ""
     chips = []
     for token, value in features[:8]:
-        if value > 0:
+        if abs(value) < 0.01:
+            chips.append(
+                f'<span class="token-chip token-chip-neutral">'
+                f'&#x26AA; {token} <small>({value:+.3f})</small></span>'
+            )
+        elif value > 0:
             chips.append(
                 f'<span class="token-chip token-chip-toxic">'
                 f'&#x1F534; {token} <small>({value:+.3f})</small></span>'

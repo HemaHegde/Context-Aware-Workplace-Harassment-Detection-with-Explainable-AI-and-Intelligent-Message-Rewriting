@@ -105,15 +105,23 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # SUGGESTION ENGINE
 # ============================================================
 REWRITE_PROMPT_TEMPLATE = (
-    "You are a workplace communication expert. "
-    "The following message is rude, hostile, or passive-aggressive. "
-    "Rewrite it as a polite, constructive, and professional workplace message "
-    "that keeps the core meaning but removes all negativity and hostility.\n\n"
-    "Rude message: {message}\n\n"
-    "Professional version:"
+    "Rewrite the following rude or hostile workplace message into a polite, professional version. "
+    "Keep the same topic and intent but remove hostility, sarcasm, and insults.\n\n"
+    "Rude: You are an absolute idiot and this report is trash.\n"
+    "Professional: This report needs significant revision. Let's work on improving it together.\n\n"
+    "Rude: Why is this taking so long? You're so slow and incompetent.\n"
+    "Professional: Could you provide an update on the progress? Let me know if there are any blockers I can help with.\n\n"
+    "Rude: Per my last email, I already explained this. Not sure how else to help you understand.\n"
+    "Professional: I wanted to follow up on my previous email. Let me know if you'd like to discuss this further.\n\n"
+    "Rude: Oh wonderful, another meeting that could have been an email.\n"
+    "Professional: I have some concerns about our current meeting schedule. Could we evaluate which discussions need a live sync?\n\n"
+    "Rude: I'm surprised you got promoted honestly. Some people just get lucky I guess.\n"
+    "Professional: Congratulations on your promotion. I look forward to seeing the contributions you'll make in your new role.\n\n"
+    "Rude: {message}\n"
+    "Professional:"
 )
-REWRITE_MAX_LENGTH = 300
-REWRITE_TEMPERATURE = 0.7
+REWRITE_MAX_LENGTH = 150
+REWRITE_TEMPERATURE = 0.3
 
 # ============================================================
 # RANDOM SEED

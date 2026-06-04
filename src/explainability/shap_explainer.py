@@ -148,38 +148,68 @@ class SHAPExplainer:
             # Fallback for empty/invalid
             return self._fallback_explanation(text)
 
-        # Create batch for occlusion
-        batch_size = len(valid_indices)
-        batch_input_ids = base_input_ids.repeat(batch_size, 1)
-        batch_attention_mask = base_attention_mask.repeat(batch_size, 1)
+        # -------------------------------------------------------
+        # CHUNKED OCCLUSION INFERENCE (avoids OOM with large batches)
+        # -------------------------------------------------------
+        # Process tokens in small chunks instead of one giant batch.
+        # This keeps peak memory usage proportional to chunk size, not
+        # the full sentence length.
+        CHUNK_SIZE = 4  # 4 forward passes per iteration
+        all_tox = []
+        all_intent = []
 
-        for b_idx, token_idx in enumerate(valid_indices):
-            # Mask out the token
-            batch_input_ids[b_idx, token_idx] = self._tokenizer.pad_token_id
-            batch_attention_mask[b_idx, token_idx] = 0
+        import gc
+        for chunk_start in range(0, len(valid_indices), CHUNK_SIZE):
+            chunk_indices = valid_indices[chunk_start:chunk_start + CHUNK_SIZE]
+            chunk_size = len(chunk_indices)
 
-        with torch.no_grad():
-            batch_outputs = self._model(batch_input_ids, batch_attention_mask)
-            batch_tox = batch_outputs["toxicity_probs"].cpu().numpy()
-            batch_intent = batch_outputs["intent_probs"].cpu().numpy()
+            chunk_ids = base_input_ids.repeat(chunk_size, 1).clone()
+            chunk_mask = base_attention_mask.repeat(chunk_size, 1).clone()
+
+            for b_idx, token_idx in enumerate(chunk_indices):
+                chunk_ids[b_idx, token_idx] = self._tokenizer.pad_token_id
+                chunk_mask[b_idx, token_idx] = 0
+
+            with torch.no_grad():
+                chunk_out = self._model(chunk_ids, chunk_mask)
+                all_tox.append(chunk_out["toxicity_probs"].cpu().numpy())
+                all_intent.append(chunk_out["intent_probs"].cpu().numpy())
+
+            # Free chunk tensors explicitly
+            del chunk_ids, chunk_mask, chunk_out
+            gc.collect()
+
+        import numpy as _np
+        batch_tox = _np.concatenate(all_tox, axis=0)
+        batch_intent = _np.concatenate(all_intent, axis=0)
 
         clean_tokens = []
         clean_importance = []
 
+        # Only include words that are UNAMBIGUOUSLY toxic/insulting.
+        # Do NOT include common English words (angry, eyes, rolling, running,
+        # sleeping, ghost, snake, rat, etc.) — these cause false positives
+        # on perfectly innocent sentences.
         toxic_keywords = {
-            "stupid": 0.5, "idiot": 0.5, "fat": 0.5, "ugly": 0.5,
+            "stupid": 0.5, "idiot": 0.5, "fat": 0.45, "ugly": 0.45,
             "dumb": 0.4, "loser": 0.4, "pathetic": 0.4, "moron": 0.5,
-            "incompetent": 0.4, "useless": 0.4, "terrible": 0.3,
-            "horrible": 0.3, "worst": 0.3, "trash": 0.4, "clown": 0.4,
-            "fool": 0.4, "hate": 0.3, "disgusting": 0.4, "poo": 0.4, "poop": 0.4
+            "incompetent": 0.4, "useless": 0.4, "terrible": 0.25,
+            "horrible": 0.25, "worst": 0.2, "trash": 0.4, "clown": 0.35,
+            "fool": 0.35, "hate": 0.25, "disgusting": 0.4,
+            # Emoji-translated phrases (only appear after preprocessing)
+            "poo": 0.4, "poop": 0.4, "vomit": 0.4, "vomiting": 0.4,
+            "facepalm": 0.35, "smirking": 0.3,
         }
+        # Sarcasm markers: ONLY boost these when intent is already sarcasm/PA
+        # AND the overall score is high enough to warrant it.
         sarcasm_markers = {
-            "oh": 0.3, "wow": 0.3, "wonderful": 0.4, "brilliant": 0.4,
-            "genius": 0.4, "sure": 0.2, "obviously": 0.3, "clearly": 0.3,
-            "already": 0.3, "again": 0.2, "just": 0.2,
+            "oh": 0.25, "wow": 0.25, "wonderful": 0.35, "brilliant": 0.35,
+            "genius": 0.35, "obviously": 0.25, "clearly": 0.25,
+            "already": 0.25, "again": 0.15,
         }
         
         intent_label = score_result.get("intent_label", "")
+        print(f"[SHAP debug] base_score: {base_score:.4f}, intent_label: {intent_label}")
 
         for b_idx, token_idx in enumerate(valid_indices):
             new_res = compute_final_score(batch_tox[b_idx], batch_intent[b_idx])
@@ -189,15 +219,6 @@ class SHAPExplainer:
             # Positive = removing it lowered the score = it pushes toward toxic
             # Negative = removing it raised the score = it pushes toward safe
             contribution = base_score - new_score
-            
-            # --- Heuristic Boost to fix Occlusion Saturation ---
-            tok_lower = tokens[token_idx].lower().strip(".,!?;:'\"")
-            
-            if tok_lower in toxic_keywords:
-                contribution += toxic_keywords[tok_lower]
-                
-            if intent_label in ["sarcasm", "passive_aggressive"] and tok_lower in sarcasm_markers:
-                contribution += sarcasm_markers[tok_lower]
             
             clean_tokens.append(tokens[token_idx])
             clean_importance.append(float(contribution))
@@ -216,6 +237,79 @@ class SHAPExplainer:
                 merged_tokens.append(tok)
                 merged_importance.append(imp)
 
+        # ---------------------------------------------------
+        # FILTER STOPWORDS & PUNCTUATION (display only)
+        # ---------------------------------------------------
+        # Removing stopwords / punctuation from BERT context changes sentence
+        # structure artificially, producing noisy delta scores. We zero out their
+        # display importance so they appear neutral (white) in the visualization.
+        # This does NOT affect the base score computation.
+        STOPWORDS = {
+            # Articles & determiners
+            "a", "an", "the", "this", "that", "these", "those", "my", "your",
+            "his", "her", "its", "our", "their", "some", "any", "all", "no",
+            # Pronouns
+            "i", "me", "we", "us", "you", "he", "she", "it", "they", "them",
+            "who", "what", "which",
+            # Prepositions
+            "in", "on", "at", "by", "for", "of", "to", "from", "with",
+            "about", "above", "below", "between", "into", "out", "up",
+            "down", "over", "under", "through", "after", "before", "during",
+            # Conjunctions
+            "and", "or", "but", "nor", "so", "yet", "if", "as", "than",
+            "because", "since", "while", "although", "though", "unless",
+            # Auxiliary verbs
+            "is", "are", "was", "were", "be", "been", "being", "am",
+            "have", "has", "had", "do", "does", "did", "will", "would",
+            "shall", "should", "may", "might", "must", "can", "could",
+            # Common filler words
+            "not", "very", "just", "also", "even", "only", "more", "most",
+            "much", "many", "few", "how", "when", "where", "why",
+        }
+
+        for idx, tok in enumerate(merged_tokens):
+            tok_clean = tok.strip().lower().strip(".,!?;:'\"()-")
+            # Zero out punctuation-only tokens
+            if not tok_clean or not any(c.isalpha() for c in tok_clean):
+                merged_importance[idx] = 0.0
+            # Zero out stopwords (but only if not a boosted toxic keyword)
+            elif tok_clean in STOPWORDS:
+                merged_importance[idx] = 0.0
+
+        # ---------------------------------------------------
+        # APPLY HEURISTIC BOOSTS TO MERGED TOKENS
+        # ---------------------------------------------------
+        # Guard: Only apply boosts when base_score indicates real risk.
+        # This prevents neutral/safe sentences from having words lit up red.
+        apply_toxic_boost = base_score >= 0.25
+        apply_sarcasm_boost = base_score >= 0.3 and intent_label in ["sarcasm", "passive_aggressive"]
+
+        for idx, tok in enumerate(merged_tokens):
+            tok_lower = tok.lower().strip(".,!?;:'\"")
+            imp = merged_importance[idx]
+            boosted = False
+
+            # Toxic keyword boost: only fire when the message is actually risky
+            # AND the token itself contributes positively (or is a strong slur).
+            if apply_toxic_boost and tok_lower in toxic_keywords:
+                # Only boost if the occlusion method already sees it as
+                # positive (i.e., removing it lowers the score) OR
+                # the keyword is a strong slur (score >= 0.4).
+                keyword_weight = toxic_keywords[tok_lower]
+                if imp > 0 or keyword_weight >= 0.4:
+                    imp = max(imp, 0.0) + keyword_weight
+                    boosted = True
+
+            # Sarcasm boost: only apply when intent is sarcasm/PA AND risky
+            if apply_sarcasm_boost and tok_lower in sarcasm_markers:
+                if imp > 0:
+                    imp = max(imp, 0.0) + sarcasm_markers[tok_lower]
+                    boosted = True
+
+            if boosted:
+                print(f"  [SHAP debug] Boosted merged token '{tok}': raw_merged_imp={merged_importance[idx]:.4f} -> new_imp={imp:.4f}")
+                merged_importance[idx] = imp
+
         signed_values = np.array(merged_importance)
         
         # Scale values slightly to make them look nice on UI
@@ -223,10 +317,8 @@ class SHAPExplainer:
         if max_abs > 0:
             signed_values = signed_values / max_abs
             # Scale by base_score to reflect overall risk magnitude
-            if base_score >= 0.3:
-                signed_values = signed_values * base_score
-            else:
-                signed_values = signed_values * (1 - base_score)
+            # (Scale by base_score directly so low-risk sentences have small scores)
+            signed_values = signed_values * base_score
 
         # ---------------------------------------------------
         # TOP FEATURES
@@ -236,7 +328,7 @@ class SHAPExplainer:
             token_values, key=lambda x: abs(x[1]), reverse=True
         )[:num_features]
 
-        html = self._generate_html(merged_tokens, signed_values.tolist())
+        html = self._generate_html(merged_tokens, signed_values.tolist(), base_score)
         summary = self._generate_summary(
             token_values_sorted, base_score, score_result
         )
@@ -253,7 +345,7 @@ class SHAPExplainer:
     # ---------------------------------------------------
     # HTML VISUALIZATION
     # ---------------------------------------------------
-    def _generate_html(self, tokens, values):
+    def _generate_html(self, tokens, values, base_score=None):
         """Generate colored HTML spans for token visualization."""
         html_parts = []
 
@@ -261,19 +353,28 @@ class SHAPExplainer:
         if max_abs == 0:
             max_abs = 1.0
 
+        # Scale intensity based on the base_score (risk level)
+        # If the score is below the warn threshold (0.3), scale down colors to white
+        score_scale = 1.0
+        if base_score is not None:
+            if base_score < 0.3:
+                score_scale = base_score / 0.3
+            else:
+                score_scale = 1.0
+
         for token, value in zip(tokens, values):
             normalized = value / max_abs
 
             if normalized > 0:
                 # Red = pushes toward toxic
-                intensity = min(abs(normalized), 1.0)
+                intensity = min(abs(normalized), 1.0) * score_scale
                 r = 255
                 g = int(255 * (1 - intensity * 0.7))
                 b = int(255 * (1 - intensity * 0.7))
                 color = f"rgb({r},{g},{b})"
             elif normalized < 0:
                 # Green = pushes away from toxic (safe)
-                intensity = min(abs(normalized), 1.0)
+                intensity = min(abs(normalized), 1.0) * score_scale
                 r = int(255 * (1 - intensity * 0.7))
                 g = 255
                 b = int(255 * (1 - intensity * 0.7))
@@ -375,19 +476,23 @@ class SHAPExplainer:
     # ---------------------------------------------------
     def _fallback_explanation(self, text: str) -> dict:
         """Simple keyword-based fallback when gradient method fails."""
+        # Only unambiguously toxic/insulting words — no common English words
         toxic_keywords = {
             "stupid": 0.9, "idiot": 0.95, "fat": 0.7, "ugly": 0.7,
             "dumb": 0.8, "loser": 0.85, "pathetic": 0.9, "moron": 0.9,
-            "incompetent": 0.8, "useless": 0.75, "terrible": 0.6,
-            "horrible": 0.6, "worst": 0.5, "trash": 0.85, "clown": 0.7,
-            "fool": 0.7, "hate": 0.6, "disgusting": 0.8,
+            "incompetent": 0.8, "useless": 0.75, "terrible": 0.55,
+            "horrible": 0.55, "worst": 0.45, "trash": 0.85, "clown": 0.65,
+            "fool": 0.65, "hate": 0.55, "disgusting": 0.8,
+            # Emoji-translated phrases
+            "poo": 0.7, "poop": 0.7, "vomit": 0.7, "vomiting": 0.7,
+            "facepalm": 0.65, "smirking": 0.6,
         }
 
         # Sarcasm / passive-aggressive markers
         sarcasm_markers = {
-            "oh": 0.3, "wow": 0.3, "wonderful": 0.4, "brilliant": 0.4,
-            "genius": 0.4, "sure": 0.2, "obviously": 0.3, "clearly": 0.3,
-            "already": 0.3, "again": 0.2,
+            "oh": 0.25, "wow": 0.25, "wonderful": 0.35, "brilliant": 0.35,
+            "genius": 0.35, "obviously": 0.25, "clearly": 0.25,
+            "already": 0.25, "again": 0.15,
         }
 
         tokens = text.lower().split()
@@ -403,7 +508,7 @@ class SHAPExplainer:
             else:
                 values.append(0.0)
 
-        html = self._generate_html(tokens, values)
+        html = self._generate_html(tokens, values, base_score=0.5)
         top_feats = sorted(
             zip(tokens, values),
             key=lambda x: abs(x[1]),

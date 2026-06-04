@@ -346,6 +346,11 @@ def get_css(dark_mode: bool = False) -> str:
         color: #059669;
         border: 1px solid rgba(16,185,129,0.2);
     }}
+    .token-chip-neutral {{
+        background: rgba(148,163,184,0.15);
+        color: #94a3b8;
+        border: 1px solid rgba(148,163,184,0.25);
+    }}
 
     /* Footer */
     .app-footer {{
