@@ -14,6 +14,7 @@ Usage:
 
 import os
 import sys
+import re
 import time
 import torch
 import numpy as np
@@ -99,6 +100,63 @@ def load_explainer():
 
 
 # ============================================================
+# PASSIVE-AGGRESSIVE PHRASE PATTERNS (compiled once at module load)
+# ============================================================
+_PA_PATTERNS_RAW = [
+    # Repetition / follow-up frustration
+    r"per my last (email|message|note)",
+    r"as i (mentioned|said|stated|noted) (before|previously|earlier|again)",
+    r"as (previously|already) mentioned",
+    r"(how many times|why do i have to) (do i|i have to|must i|keep)",
+    r"(i don.?t know|not sure) how many times",
+    r"have to keep (repeating|explaining|saying|telling)",
+    r"i('ve)? been (waiting|following up)",
+    r"following up (for the|again|a (second|third|fourth|fifth))",
+    r"(for the |this is the )[a-z0-9]+(st|nd|rd|th)? (time|follow.?up|reminder)",
+    r"i.?ll wait for your response.{0,10}again",
+    r"not sure if you missed my (previous|last|earlier)",
+    # Backhanded / sarcastic thanks
+    r"thanks for finally",
+    r"(glad|nice|great) (you could|to see you) (finally|actually|eventually)",
+    r"thanks for the update.{0,10}even though",
+    r"even though i didn.?t ask",
+    r"thanks for your (input|thoughts|contribution).{0,20}i.?ll (be sure to|definitely|file)",
+    # Implied incompetence / condescension
+    r"(apparently|clearly) i need to spell this out",
+    r"let me (try to )?(explain|describe) this in (simpler|clearer|plainer) terms",
+    r"maybe check with someone more experienced",
+    r"i.?ll (just )?(go ahead and )?do it myself",
+    r"i.?ll (just )?redo (the )?(entire|whole|all of)",
+    r"i.?ll (just )?stay late (again|to make)",
+    r"since (apparently|clearly|evidently) (it|this|that|everything|i)",
+    r"since it clearly needs",
+    r"i hope this (email|message) finds you well.{0,40}(didn.?t|last (five|few|several|three|four)|previous)",
+    # Sarcastic deference / implied guilt
+    r"please don.?t let me interrupt",
+    r"feel free to take your time.{0,40}(deadline|anything|whenever)",
+    r"must be (nice|tough|great|wonderful|lovely) to (have|work|be)",
+    r"your (confidence|attention to detail) is admirable",
+    r"(certainly|definitely) (unique|one way|an interesting)",
+    r"that.?s certainly one way",
+    r"whenever that may be",
+    r"must be tough working such long hours",
+    r"hard to tell$",
+    # Indirect / veiled criticism
+    r"not everyone (checks?|reads?|follows?|seems? to|bothers? to)",
+    r"some of us (actually (prepared|did|finished|completed|got it done)|did our part)",
+    r"as per the policy that everyone else",
+    r"i would have included you.{0,30}but we needed it done",
+    r"i.?m (copying|cc.?ing) your manager",
+    r"it.?s not like we have a deadline",
+    r"\bfor once\b",
+    r"\bat least you tried\b",
+    r"i.?m sure everyone appreciates.{0,30}(thorough|approach|unique)",
+    r"priorities (have|seem to have) shifted",
+    r"until someone decides? to (respond|reply|answer)",
+]
+_PA_COMPILED = [re.compile(p, re.IGNORECASE) for p in _PA_PATTERNS_RAW]
+
+# ============================================================
 # ANALYSIS FUNCTION
 # ============================================================
 def analyze_message(text: str, model, tokenizer, threshold_engine) -> dict:
@@ -145,6 +203,23 @@ def analyze_message(text: str, model, tokenizer, threshold_engine) -> dict:
         if np.argmax(intent_probs) == 0:
             intent_probs[0] = 0.05
             intent_probs[3] = 0.95
+
+    # --- PASSIVE-AGGRESSIVE PHRASE DETECTOR ---
+    # BERT struggles with subtle PA language that has no explicit toxic keywords.
+    # Uses the module-level _PA_COMPILED patterns (compiled once at startup).
+    # Only fires when BERT has already labelled the message as neutral (index 0).
+    # Nudges scores into WARN territory (~0.49) without falsely blocking.
+    pa_phrase_matched = any(p.search(lower_processed) for p in _PA_COMPILED)
+
+    if pa_phrase_matched and np.argmax(intent_probs) == 0:  # Only when BERT says neutral
+        # Final score = 0.6*0.38 + 0.4*(0.92*0.7) ≈ 0.23 + 0.26 = 0.49 → WARN
+        if tox_probs[1] < 0.4:
+            tox_probs[1] = 0.38
+            tox_probs[0] = 0.62
+        intent_probs[0] = 0.05   # neutral
+        intent_probs[1] = 0.02   # harassment
+        intent_probs[2] = 0.01   # sarcasm
+        intent_probs[3] = 0.92   # passive_aggressive
 
     score_result = compute_final_score(tox_probs, intent_probs)
     decision = threshold_engine.decide(score_result["final_score"])

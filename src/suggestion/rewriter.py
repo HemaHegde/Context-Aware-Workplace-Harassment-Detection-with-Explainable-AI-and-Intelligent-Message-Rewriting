@@ -158,7 +158,7 @@ class MessageRewriter:
             (r"\b(q[1-4]\s+report|quarterly report|annual report)\b", "the {0}"),
             (r"\b(report|document|proposal|brief)\b", "the {0}"),
             (r"\b(presentation|demo|pitch|slides)\b", "the {0}"),
-            (r"\b(email|message|memo|slack|notification|chat|thread)\b", "the {0}"),
+            (r"\b(email|mail|message|memo|slack|notification|chat|thread)\b", "the {0}"),
             (r"\b(code|pull request|PR|commit|branch|merge|script)\b", "the {0}"),
             (r"\b(design|mockup|wireframe|prototype|architecture)\b", "the {0}"),
             # Events
@@ -167,6 +167,8 @@ class MessageRewriter:
             (r"\b(review|feedback|evaluation|assessment|testing|QA)\b", "the {0}"),
             (r"\b(interview|onboarding|training|workshop)\b", "the {0}"),
             # Work concepts
+            (r"\b(reply|replied|response|respond)\b", "the response"),
+            (r"\b(days|weeks|hours|time|turnaround|delay|delayed)\b", "the turnaround time"),
             (r"\b(project|task|assignment|ticket|issue|bug|feature)\b", "the {0}"),
             (r"\b(performance|results|output|deliverable|analysis|data|dataset|metrics|analytics)\b", "the {0}"),
             (r"\b(promotion|raise|bonus|salary|compensation|promoted)\b", "the promotion"),
@@ -234,7 +236,8 @@ class MessageRewriter:
         """Build a professional rewrite using extracted context."""
 
         # Catch pure insults (no professional context extracted)
-        if topic == "this matter" and (intent_label == "harassment" or toxicity_score > 0.8):
+        # Only trigger fallback for harassment or highly toxic neutral messages
+        if topic == "this matter" and (intent_label == "harassment" or (intent_label == "neutral" and toxicity_score > 0.8)):
             return (
                 "I'd like to address a concern professionally. Could we schedule a time "
                 "to discuss this constructively? I want to ensure we communicate respectfully "
