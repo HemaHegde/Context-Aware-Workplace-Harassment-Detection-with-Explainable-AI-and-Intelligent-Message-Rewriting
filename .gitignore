@@ -16,3 +16,9 @@ env/
 
 # Environment variables
 .env
+
+# Benchmark chart outputs
+chart_*.png
+
+# Auto-generated reports
+Why We Migrated Models.md
