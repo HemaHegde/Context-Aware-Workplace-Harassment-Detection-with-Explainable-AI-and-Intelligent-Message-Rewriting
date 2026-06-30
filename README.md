@@ -119,18 +119,6 @@ Workplace Harassment/
 │   └── best_model/
 │       └── best_model.pt          # 💾  Saved fine-tuned BERT checkpoint
 │
-├── docs/
-│   └── professionalism_score.md   # 📖  Detailed scoring methodology documentation
-│
-├── chart_1_toxicity.png           # 📈  Toxicity reduction comparison chart
-├── chart_2_similarity.png         # 📈  Semantic similarity comparison chart
-├── chart_3_professionalism.png    # 📈  Professionalism score comparison chart
-├── chart_4_readability.png        # 📈  Readability comparison chart
-├── chart_5_latency.png            # 📈  Inference latency comparison chart
-├── chart_6_cpu.png                # 📈  CPU usage comparison chart
-├── chart_7_memory.png             # 📈  Memory delta comparison chart
-├── chart_8_radar.png              # 📈  Radar chart (all 4 metrics combined)
-│
 └── requirements.txt               # 📦  Python dependencies
 ```
 
@@ -211,22 +199,7 @@ Measures model size, inference latency (per-sample and burst), CPU utilization, 
 python energy_benchmark.py
 ```
 
----
 
-## 📐 Professionalism Score
-
-The `PipelineEvaluator` computes a custom **Professionalism Score (0–1)** using a 4-component weighted heuristic:
-
-| Component | Weight | Logic |
-|---|---|---|
-| Formal Vocabulary Ratio | **+0.40** | Presence of constructive words (collaborate, align, review, ...) |
-| Absence of Informal/Toxic Vocabulary | **+0.30** | Penalizes slang and toxicity (idiot, stupid, trash, ...) |
-| Absence of Personal Attacks | **+0.20** | Regex detection of directed hostility |
-| Structural Quality | **+0.10** | Proper capitalization + sentence-ending punctuation |
-
-See [`docs/professionalism_score.md`](docs/professionalism_score.md) for full methodology and worked examples.
-
----
 
 ## 📦 Datasets
 
@@ -319,17 +292,7 @@ importance(token_i) = || ∇(output) · embedding_i ||₂
 | F1 Score | ≥ 0.85 | ≥ 0.80 |
 | Accuracy | ≥ 0.87 | ≥ 0.82 |
 
----
 
-## 🗺️ Roadmap
-
-- [ ] GPU-accelerated training and inference support
-- [ ] Real-time REST API endpoint (FastAPI)
-- [ ] Multi-language support (multilingual BERT)
-- [ ] Feedback loop for continuous model retraining from user corrections
-- [ ] Larger synthetic workplace corpus for data augmentation
-
----
 
 ## 📄 License
 
