@@ -34,7 +34,15 @@ SYNTHETIC_DATA_PATH = os.path.join(SYNTHETIC_DATA_DIR, "synthetic_workplace.csv"
 # MODEL CONFIGURATION
 # ============================================================
 BERT_MODEL_NAME = "bert-base-uncased"
-FLAN_T5_MODEL_NAME = "google/flan-t5-base"
+T5_PARAPHRASER_MODEL_NAME = "humarin/chatgpt_paraphraser_on_T5_base"
+PARADETOX_MODEL_NAME = "s-nlp/bart-base-detox"
+
+# Ollama Phi-3 Configuration (Primary Production Model)
+OLLAMA_API_URL = "http://localhost:11434/api/generate"
+OLLAMA_MODEL = "phi3:mini"
+
+# Stage 2 professional rewriter (Flan-T5-Large for better reasoning)
+PROFESSIONAL_REWRITER_MODEL_NAME = "google/flan-t5-large"
 
 # ============================================================
 # TOKENIZER SETTINGS
@@ -89,6 +97,7 @@ INTENT_RISK_SCORES = {
 ALLOW_THRESHOLD = 0.3      # score < 0.3 → ALLOW
 WARN_THRESHOLD = 0.6       # 0.3 <= score <= 0.6 → WARN
                             # score > 0.6 → BLOCK
+PHI3_TOXICITY_THRESHOLD = 0.3  # Threshold above which Phi-3 rewriting is triggered
 
 # ============================================================
 # DATASET BALANCING
@@ -122,6 +131,60 @@ REWRITE_PROMPT_TEMPLATE = (
 )
 REWRITE_MAX_LENGTH = 150
 REWRITE_TEMPERATURE = 0.3
+
+# ============================================================
+# OLLAMA PROFESSIONAL FEEDBACK REWRITER (PHI-3)
+# ============================================================
+OLLAMA_PROMPT_TEMPLATE = (
+    "You are a workplace communication assistant.\n"
+    "Your task is to rewrite workplace messages into professional, respectful, and constructive feedback.\n\n"
+    "Rules:\n"
+    "* Return ONLY the rewritten message.\n"
+    "* Do NOT write emails.\n"
+    "* Do NOT add greetings.\n"
+    "* Do NOT add introductions.\n"
+    "* Do NOT add sign-offs.\n"
+    "* Do NOT use phrases such as:\n"
+    "  * Dear ...\n"
+    "  * Hello ...\n"
+    "  * Warm Regards\n"
+    "  * Kind Regards\n"
+    "  * Sincerely\n"
+    "  * Thank you for your understanding\n"
+    "* Do NOT create placeholders like [Name], [Recipient], [Manager], etc.\n"
+    "* Do NOT explain why the message is toxic.\n"
+    "* Do NOT analyze the message.\n"
+    "* Do NOT describe the rewrite.\n"
+    "* Keep the output concise.\n"
+    "* Maximum 2 sentences.\n"
+    "* Preserve the original intent and criticism.\n"
+    "* Remove sarcasm, insults, aggression, and toxic language.\n"
+    "* Focus on work quality, communication, behavior, outcomes, or processes.\n"
+    "* Make the output suitable for workplace communication.\n\n"
+    "Message:\n{input_text}\n\n"
+    "Expected Examples:\n\n"
+    "Input:\n"
+    "\"wow you finally replied after three days\"\n\n"
+    "Output:\n"
+    "\"Thank you for getting back to me. More timely responses would help maintain smoother communication and project progress.\"\n\n"
+    "Input:\n"
+    "\"You are an absolute idiot and this report is trash.\"\n\n"
+    "Output:\n"
+    "\"The report does not meet the expected quality standards and would benefit from additional revisions and improvements.\"\n\n"
+    "Input:\n"
+    "\"Stop wasting everyone's time with these stupid ideas.\"\n\n"
+    "Output:\n"
+    "\"I believe these ideas require further evaluation before moving forward to ensure they effectively address the team's objectives.\"\n\n"
+    "Input:\n"
+    "\"you are such a fat employee\"\n\n"
+    "Output:\n"
+    "\"It would be more constructive to focus on work performance and professional responsibilities.\"\n\n"
+    "Output:\n"
+)
+OLLAMA_TEMPERATURE = 0.2
+OLLAMA_TOP_P = 0.9
+OLLAMA_NUM_PREDICT = 80
+
 
 # ============================================================
 # RANDOM SEED

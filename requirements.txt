@@ -22,3 +22,6 @@ plotly>=5.15.0
 
 # Utilities
 tqdm>=4.65.0
+textstat>=0.7.0
+requests>=2.31.0
+psutil>=5.9.0

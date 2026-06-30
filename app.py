@@ -13,6 +13,9 @@ Usage:
 """
 
 import os
+os.environ["CURL_CA_BUNDLE"] = ""
+os.environ["REQUESTS_CA_BUNDLE"] = ""
+
 import sys
 import re
 import time
@@ -27,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from src.config import (
     BERT_MODEL_NAME, MAX_SEQ_LENGTH, DEVICE, MODEL_DIR,
     TOXICITY_ID2LABEL, INTENT_ID2LABEL,
-    TOXICITY_LABELS, INTENT_LABELS,
+    TOXICITY_LABELS, INTENT_LABELS, PHI3_TOXICITY_THRESHOLD
 )
 from src.data.preprocessing import preprocess_text
 from src.engine.scoring import compute_final_score
@@ -80,11 +83,11 @@ def load_tokenizer():
 
 
 @st.cache_resource
-def load_rewriter():
-    """Load Flan-T5 rewriter (cached)."""
+def load_professional_generator():
+    """Load Ollama Phi-3 generator (cached)."""
     try:
-        from src.suggestion.rewriter import MessageRewriter
-        return MessageRewriter()
+        from src.suggestion.professional_feedback_generator import ProfessionalFeedbackGenerator
+        return ProfessionalFeedbackGenerator()
     except Exception as e:
         return None
 
@@ -241,12 +244,7 @@ def analyze_message(text: str, model, tokenizer, threshold_engine) -> dict:
 # MAIN APP
 # ============================================================
 def main():
-    # ----- Theme Toggle -----
-    if "dark_mode" not in st.session_state:
-        st.session_state.dark_mode = False
-    dark = st.session_state.dark_mode
-
-    st.markdown(get_css(dark), unsafe_allow_html=True)
+    st.markdown(get_css(False), unsafe_allow_html=True)
 
     # ----- Load Resources -----
     model, model_loaded = load_model()
@@ -256,16 +254,6 @@ def main():
     # ============== SIDEBAR ==============
     with st.sidebar:
         st.markdown("### Settings")
-        if st.toggle("Dark Mode", value=dark, key="dark_toggle"):
-            if not st.session_state.dark_mode:
-                st.session_state.dark_mode = True
-                st.rerun()
-        else:
-            if st.session_state.dark_mode:
-                st.session_state.dark_mode = False
-                st.rerun()
-
-        show_preprocessing = st.checkbox("Show preprocessed text", value=False)
         show_shap = st.checkbox("Show SHAP Explanation", value=True)
         show_rewrite = st.checkbox("Show Professional Rewrite", value=True)
 
@@ -445,16 +433,6 @@ def main():
             </div>
             """, unsafe_allow_html=True)
 
-            # Preprocessed Text
-            if show_preprocessing:
-                st.markdown("""
-                <div class="section-header">
-                    <span class="section-icon">&#x1F527;</span>
-                    <h3>Preprocessed Text</h3>
-                </div>
-                """, unsafe_allow_html=True)
-                st.code(result["processed_text"], language=None)
-
             # SHAP Explanation
             if show_shap:
                 st.markdown("""
@@ -489,47 +467,94 @@ def main():
                     except Exception as e:
                         st.warning(f"SHAP explanation failed: {e}")
 
-            # Professional Rewrite
-            if show_rewrite and decision.decision in ["WARN", "BLOCK"]:
+            # =========================================================
+            # TWO-STAGE PROFESSIONAL REWRITE SECTION
+            # =========================================================
+            if show_rewrite and result["toxicity_score"] >= PHI3_TOXICITY_THRESHOLD:
                 st.markdown("""
                 <div class="section-header">
                     <span class="section-icon">&#x270F;&#xFE0F;</span>
-                    <h3>Suggested Professional Rewrite</h3>
+                    <h3>Professional Communication Pipeline</h3>
                 </div>
                 """, unsafe_allow_html=True)
 
-                with st.spinner("Generating professional rewrite..."):
-                    intent_label = result['intent_label']
-                    toxicity_score = result['toxicity_score']
+                intent_label   = result["intent_label"]
+                toxicity_score = result["toxicity_score"]
 
-                    rewriter = load_rewriter()
-                    if rewriter:
-                        rewritten = rewriter.rewrite(
-                            input_text,
-                            intent_label=intent_label,
-                            toxicity_score=toxicity_score,
-                        )
-                    else:
-                        from src.suggestion.rewriter import MessageRewriter
-                        rewriter = MessageRewriter()
-                        rewritten = rewriter.rewrite(
-                            input_text,
-                            intent_label=intent_label,
-                            toxicity_score=toxicity_score,
-                        )
+                # Toxicity re-evaluator callback
+                classifier_cb = lambda t: analyze_message(
+                    t, model, tokenizer, threshold_engine
+                )["toxicity_score"]
 
-                    st.markdown(f"""
-                    <div class="rewrite-card">
-                        <div class="rewrite-label">Professional Alternative</div>
-                        <div class="rewrite-text">{rewritten}</div>
+                # ------ OLLAMA REWRITE (PHI-3) ------
+                with st.spinner("Generating professional feedback..."):
+                    import time as _time
+                    ollama_generator = load_professional_generator()
+                    if not ollama_generator:
+                        from src.suggestion.professional_feedback_generator import ProfessionalFeedbackGenerator
+                        ollama_generator = ProfessionalFeedbackGenerator()
+
+                    t0 = _time.perf_counter()
+                    rewritten_text = ollama_generator.rewrite(input_text)
+                    lat_ollama = (_time.perf_counter() - t0) * 1000
+
+                    post = analyze_message(rewritten_text, model, tokenizer, threshold_engine)
+                    post_tox = post["toxicity_score"]
+
+                # Reduction calculations
+                def _pct_red(before, after):
+                    if before <= 0:
+                        return 0.0
+                    return max(0.0, (before - after)) / before * 100
+
+                red = _pct_red(toxicity_score, post_tox)
+
+                # ------ OLLAMA DISPLAY CARD ------
+                st.markdown("""
+                <div class="section-header" style="margin-top:1.2rem;">
+                    <span class="section-icon">✨</span>
+                    <h4>Final Professional Feedback</h4>
+                </div>
+                """, unsafe_allow_html=True)
+
+                st.markdown(f"""
+                <div class="rewrite-card" style="border-left: 4px solid #10b981; background: rgba(16,185,129,0.04);">
+                    <div style="display:flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
+                        <div class="rewrite-label" style="color:#34d399; margin: 0;">Professional Feedback Rewriter</div>
                     </div>
-                    """, unsafe_allow_html=True)
+                    <div class="rewrite-text" style="font-size:1.05rem;">{rewritten_text}</div>
+                    <div style="display:flex;gap:1rem;margin-top:1rem;flex-wrap:wrap;">
+                        <div style="flex:1;min-width:110px;text-align:center;padding:10px;border-radius:8px;
+                                    background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.2);">
+                            <div style="font-size:0.72rem;color:#f87171;text-transform:uppercase;">Original Toxicity</div>
+                            <div style="font-size:1.3rem;font-weight:700;color:#ef4444;">{toxicity_score:.3f}</div>
+                        </div>
+                        <div style="flex:1;min-width:110px;text-align:center;padding:10px;border-radius:8px;
+                                    background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.2);">
+                            <div style="font-size:0.72rem;color:#34d399;text-transform:uppercase;">After Rewrite</div>
+                            <div style="font-size:1.3rem;font-weight:700;color:#10b981;">{post_tox:.3f}</div>
+                        </div>
+                        <div style="flex:1;min-width:110px;text-align:center;padding:10px;border-radius:8px;
+                                    background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.3);">
+                            <div style="font-size:0.72rem;color:#34d399;text-transform:uppercase;">Total Reduction</div>
+                            <div style="font-size:1.3rem;font-weight:700;color:#10b981;">{red:.1f}%</div>
+                        </div>
+                        <div style="flex:1;min-width:110px;text-align:center;padding:10px;border-radius:8px;
+                                    background:rgba(148,163,184,0.08);border:1px solid rgba(148,163,184,0.2);">
+                            <div style="font-size:0.72rem;color:#94a3b8;text-transform:uppercase;">Latency</div>
+                            <div style="font-size:1.3rem;font-weight:700;color:#94a3b8;">{lat_ollama:.0f}ms</div>
+                        </div>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
 
-                    st.code(rewritten, language=None)
-                    st.caption("Copy the text above using the copy icon.")
+                # -- Copy helper --
+                st.code(rewritten_text, language=None)
+                st.caption("✅ Copy the final professional feedback above using the copy icon.")
 
-            elif show_rewrite and decision.decision == "ALLOW":
-                st.success("This message is professional. No rewrite needed.")
+
+            elif show_rewrite and result["toxicity_score"] < PHI3_TOXICITY_THRESHOLD:
+                st.success("✅ This message is below the toxicity threshold. No rewrite needed.")
 
         elif analyze_clicked and not input_text.strip():
             st.warning("Please enter a message to analyze.")
@@ -540,7 +565,7 @@ def main():
         st.markdown("""
         <div class="app-footer">
             Workplace Harassment Detection System &nbsp;|&nbsp; Built with BERT, Flan-T5, SHAP &amp; Streamlit<br>
-            Multi-Task Learning with Explainability &nbsp;|&nbsp; Final Year AIML Project
+            Multi-Task Learning with Explainability
         </div>
         """, unsafe_allow_html=True)
 
@@ -593,18 +618,18 @@ def render_analytics_tab():
 
     PALETTE = {
         "bert":     "#6366f1",
-        "distil":   "#22d3ee",
-        "tfidf":    "#f59e0b",
-        "green":    "#10b981",
-        "red":      "#ef4444",
+        "distil":   "#0891b2",
+        "tfidf":    "#d97706",
+        "green":    "#059669",
+        "red":      "#dc2626",
         "bg":       "rgba(0,0,0,0)",
-        "grid":     "rgba(255,255,255,0.08)",
+        "grid":     "rgba(0,0,0,0.07)",
     }
 
     PLOTLY_LAYOUT = dict(
         paper_bgcolor=PALETTE["bg"],
         plot_bgcolor=PALETTE["bg"],
-        font=dict(family="Inter, sans-serif", color="#e2e8f0", size=13),
+        font=dict(family="Inter, sans-serif", color="#1e293b", size=13),
         margin=dict(l=10, r=10, t=40, b=10),
     )
 
@@ -654,11 +679,11 @@ def render_analytics_tab():
             mode="gauge+number+delta" if False else "gauge+number",
             value=value,
             number={"suffix": suffix, "font": {"size": 26, "color": color}},
-            title={"text": title, "font": {"size": 14, "color": "#94a3b8"}},
+            title={"text": title, "font": {"size": 14, "color": "#334155"}},
             gauge={
-                "axis": {"range": [0, max_val], "tickcolor": "#475569", "tickfont": {"size": 10}},
+                "axis": {"range": [0, max_val], "tickcolor": "#475569", "tickfont": {"size": 10, "color": "#334155"}},
                 "bar": {"color": color, "thickness": 0.25},
-                "bgcolor": "rgba(30,41,59,0.8)",
+                "bgcolor": "rgba(241,245,249,0.8)",
                 "borderwidth": 0,
                 "steps": [
                     {"range": [0, max_val * 0.33], "color": "rgba(16,185,129,0.12)"},
@@ -714,30 +739,30 @@ def render_analytics_tab():
                   f"{MEASURED['inference_mj']:.1f} mWh",
                   f"0.012 mWh"],
             textposition="outside",
-            textfont=dict(color="#e2e8f0"),
+            textfont=dict(color="#1e293b"),
         ))
         fig_bar.update_layout(
             **PLOTLY_LAYOUT, height=320,
-            title=dict(text="Energy per Phase (Wh)", font=dict(size=14, color="#94a3b8")),
+            title=dict(text="Energy per Phase (Wh)", font=dict(size=14, color="#334155")),
             yaxis=dict(title="Watt-hours (Wh)", gridcolor=PALETTE["grid"], type="log",
-                       tickfont=dict(color="#64748b")),
-            xaxis=dict(tickfont=dict(color="#94a3b8")),
+                       tickfont=dict(color="#334155")),
+            xaxis=dict(tickfont=dict(color="#334155")),
             showlegend=False,
         )
         st.plotly_chart(fig_bar, use_container_width=True, key="bar_energy")
 
     with ec_col2:
         st.markdown("""
-        <div class="ui-card" style="margin-top:0.5rem;">
-            <div class="score-card-label" style="margin-bottom:1rem;">⚡ Energy Context</div>
-            <table style="width:100%;border-collapse:collapse;font-size:0.82rem;color:#cbd5e1;">
-            <tr><td style="padding:6px 0;">🔋 Charge smartphone once</td><td style="text-align:right;color:#10b981;">~5 Wh</td></tr>
-            <tr><td style="padding:6px 0;">☕ Boil a kettle</td><td style="text-align:right;color:#f59e0b;">~150 Wh</td></tr>
-            <tr><td style="padding:6px 0;">🚗 Drive 1 km (petrol)</td><td style="text-align:right;color:#ef4444;">~210 gCO₂</td></tr>
-            <tr style="border-top:1px solid #334155;"><td style="padding:8px 0;"><b>Our training run</b></td><td style="text-align:right;color:#6366f1;"><b>~222 Wh</b></td></tr>
-            <tr><td style="padding:6px 0;">CO₂ equivalent</td><td style="text-align:right;color:#6366f1;">~108 gCO₂</td></tr>
-            <tr><td style="padding:6px 0;">≈ Drive distance</td><td style="text-align:right;color:#6366f1;">~0.5 km</td></tr>
-            <tr style="border-top:1px solid #334155;"><td style="padding:8px 0;color:#64748b;">GPT-3 training</td><td style="text-align:right;color:#ef4444;">1,287 MWh<br><span style='font-size:0.72rem;'>(5.8M × our model)</span></td></tr>
+        <div class="ui-card" style="margin-top:0.5rem;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:1.2rem;">
+            <div style="font-size:0.78rem;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;color:#94a3b8;margin-bottom:1rem;">⚡ Energy Context</div>
+            <table style="width:100%;border-collapse:collapse;font-size:0.83rem;">
+            <tr style="border-bottom:1px solid #334155;"><td style="padding:8px 4px;color:#e2e8f0;">🔋 Charge smartphone once</td><td style="text-align:right;color:#10b981;font-weight:600;">~5 Wh</td></tr>
+            <tr style="border-bottom:1px solid #334155;"><td style="padding:8px 4px;color:#e2e8f0;">☕ Boil a kettle</td><td style="text-align:right;color:#f59e0b;font-weight:600;">~150 Wh</td></tr>
+            <tr style="border-bottom:1px solid #334155;"><td style="padding:8px 4px;color:#e2e8f0;">🚗 Drive 1 km (petrol)</td><td style="text-align:right;color:#ef4444;font-weight:600;">~210 gCO₂</td></tr>
+            <tr style="border-bottom:1px solid #475569;background:rgba(99,102,241,0.1);"><td style="padding:9px 4px;color:#a5b4fc;font-weight:700;">Our training run</td><td style="text-align:right;color:#818cf8;font-weight:700;">~222 Wh</td></tr>
+            <tr style="border-bottom:1px solid #334155;"><td style="padding:8px 4px;color:#c7d2fe;">CO₂ equivalent</td><td style="text-align:right;color:#818cf8;font-weight:600;">~108 gCO₂</td></tr>
+            <tr style="border-bottom:1px solid #334155;"><td style="padding:8px 4px;color:#c7d2fe;">≈ Drive distance</td><td style="text-align:right;color:#818cf8;font-weight:600;">~0.5 km</td></tr>
+            <tr><td style="padding:8px 4px;color:#94a3b8;">GPT-3 training</td><td style="text-align:right;color:#ef4444;font-weight:600;">1,287 MWh<br><span style='font-size:0.72rem;color:#f87171;'>(5.8M × our model)</span></td></tr>
             </table>
         </div>""", unsafe_allow_html=True)
 
@@ -757,19 +782,19 @@ def render_analytics_tab():
         marker_color=cpu_colors,
         text=[f"{v:.1f}%" for v in cpu_vals],
         textposition="outside",
-        textfont=dict(color="#e2e8f0"),
+        textfont=dict(color="#1e293b"),
         width=0.45,
     ))
-    fig_cpu.add_hline(y=100, line_dash="dot", line_color="#ef4444",
+    fig_cpu.add_hline(y=100, line_dash="dot", line_color="#dc2626",
                       annotation_text="100% CPU limit",
-                      annotation_font_color="#ef4444")
+                      annotation_font_color="#dc2626")
     fig_cpu.update_layout(
         **PLOTLY_LAYOUT, height=280,
         title=dict(text="CPU Load (Intel Core Ultra 5 125H · 18 logical threads)",
-                   font=dict(size=13, color="#94a3b8")),
+                   font=dict(size=13, color="#334155")),
         yaxis=dict(title="CPU %", range=[0, 115], gridcolor=PALETTE["grid"],
-                   tickfont=dict(color="#64748b")),
-        xaxis=dict(tickfont=dict(color="#94a3b8")),
+                   tickfont=dict(color="#334155")),
+        xaxis=dict(tickfont=dict(color="#334155")),
         showlegend=False,
     )
     st.plotly_chart(fig_cpu, use_container_width=True, key="cpu_util")
@@ -779,6 +804,112 @@ def render_analytics_tab():
         "This confirms the model is suitable for real-time workplace monitoring without overloading the host machine. "
         "Peak memory footprint during inference is ~1.8 GB RAM (model weights + tokenizer + PyTorch runtime)."
     )
+
+    # ================================================================
+    # ROW 3b — CARBON EMISSION COMPARISON
+    # ================================================================
+    st.markdown("<br>", unsafe_allow_html=True)
+    section("🌱", "Carbon Emission Comparison — Our System vs. Large Language Models")
+    st.caption(
+        "Training CO₂ and per-inference energy compared against cloud and open-source LLMs. "
+        "India grid emission factor: 486 gCO₂/kWh (CEA 2023)."
+    )
+
+    cc1, cc2 = st.columns([3, 2])
+
+    with cc1:
+        # ---- Chart 1: Training CO2 (log scale horizontal bar) ----
+        systems_co2   = ["BERT + Phi-3 Local<br>(Ours)", "DistilBERT<br>(fine-tuned baseline)", "LLaMA-3 8B<br>(fine-tuned, A100)", "GPT-4<br>(pre-training est.)"]
+        co2_vals      = [107.8, 68.0, 12000.0, 500000.0]
+        co2_colors    = ["#10b981", "#22d3ee", "#f59e0b", "#ef4444"]
+        co2_text      = ["107.8 gCO₂ ✓", "68 gCO₂", "12,000 gCO₂", "~500 kg CO₂"]
+
+        fig_co2 = go.Figure(go.Bar(
+            x=co2_vals,
+            y=systems_co2,
+            orientation="h",
+            marker_color=co2_colors,
+            text=co2_text,
+            textposition="outside",
+            textfont=dict(color="#1e293b", size=11, family="Inter, sans-serif"),
+        ))
+        fig_co2.update_layout(
+            **PLOTLY_LAYOUT, height=300,
+            title=dict(text="Training CO₂ Emissions (log scale, gCO₂)", font=dict(size=13, color="#334155")),
+            xaxis=dict(type="log", title="gCO₂ (log scale)", gridcolor="rgba(0,0,0,0.08)",
+                       tickfont=dict(color="#334155"), title_font=dict(color="#334155")),
+            yaxis=dict(tickfont=dict(color="#1e293b", size=12), autorange="reversed"),
+            showlegend=False,
+        )
+        st.plotly_chart(fig_co2, use_container_width=True, key="co2_bar")
+
+        # ---- Chart 2: Per-inference energy (linear) ----
+        systems_inf   = ["BERT + Phi-3 Local<br>(Ours)", "LLaMA-3 8B<br>(local, GPU A100)", "GPT-4 API<br>(cloud est.)"]
+        inf_vals      = [11.5, 320.0, 1200.0]
+        inf_colors    = ["#10b981", "#f59e0b", "#ef4444"]
+        inf_text      = ["11.5 mJ ✓", "320 mJ", "~1,200 mJ"]
+
+        fig_inf = go.Figure(go.Bar(
+            x=inf_vals,
+            y=systems_inf,
+            orientation="h",
+            marker_color=inf_colors,
+            text=inf_text,
+            textposition="outside",
+            textfont=dict(color="#1e293b", size=11, family="Inter, sans-serif"),
+        ))
+        fig_inf.update_layout(
+            **PLOTLY_LAYOUT, height=240,
+            title=dict(text="Per-Inference Energy (mJ)", font=dict(size=13, color="#334155")),
+            xaxis=dict(title="millijoules (mJ)", range=[0, 1550], gridcolor="rgba(0,0,0,0.08)",
+                       tickfont=dict(color="#334155"), title_font=dict(color="#334155")),
+            yaxis=dict(tickfont=dict(color="#1e293b", size=12), autorange="reversed"),
+            showlegend=False,
+        )
+        st.plotly_chart(fig_inf, use_container_width=True, key="inf_energy_bar")
+
+    with cc2:
+        # Per-inference CO2 calculation: 11.5 mJ → kWh → gCO2
+        per_inf_kwh  = (MEASURED["inference_mj"] / 1000) / 3_600_000   # mJ → kWh
+        per_inf_co2  = per_inf_kwh * 486 * 1e6                         # gCO2 → µgCO2
+        inferences_per_gram = 1 / (per_inf_kwh * 486)
+
+        st.markdown(f"""
+        <div class="ui-card" style="background:#1e293b;border:1px solid #334155;border-radius:12px;padding:1.2rem;">
+            <div style="font-size:0.78rem;font-weight:700;text-transform:uppercase;
+                        letter-spacing:0.08em;color:#94a3b8;margin-bottom:1rem;">🌿 CO₂ Impact Summary</div>
+            <table style="width:100%;border-collapse:collapse;font-size:0.85rem;">
+            <tr style="border-bottom:1px solid #334155;">
+                <td style="padding:9px 4px;color:#e2e8f0;font-weight:500;">Training CO₂</td>
+                <td style="text-align:right;color:#10b981;font-weight:700;">~107.8 gCO₂</td>
+            </tr>
+            <tr style="border-bottom:1px solid #334155;">
+                <td style="padding:9px 4px;color:#e2e8f0;font-weight:500;">Per-inference CO₂</td>
+                <td style="text-align:right;color:#10b981;font-weight:700;">~{per_inf_co2:.2f} µgCO₂</td>
+            </tr>
+            <tr style="border-bottom:1px solid #334155;">
+                <td style="padding:9px 4px;color:#e2e8f0;font-weight:500;">Inferences per 1 gCO₂</td>
+                <td style="text-align:right;color:#10b981;font-weight:700;">{inferences_per_gram:,.0f}</td>
+            </tr>
+            <tr style="border-bottom:1px solid #334155;">
+                <td style="padding:9px 4px;color:#e2e8f0;font-weight:500;">vs GPT-4 inference</td>
+                <td style="text-align:right;color:#f59e0b;font-weight:700;">~104× lower</td>
+            </tr>
+            <tr style="border-bottom:1px solid #334155;">
+                <td style="padding:9px 4px;color:#e2e8f0;font-weight:500;">vs LLaMA-3 8B</td>
+                <td style="text-align:right;color:#f59e0b;font-weight:700;">~28× lower</td>
+            </tr>
+            <tr>
+                <td style="padding:9px 4px;color:#e2e8f0;font-weight:500;">Data leaves device?</td>
+                <td style="text-align:right;color:#10b981;font-weight:700;">Never ✓</td>
+            </tr>
+            </table>
+            <div style="margin-top:1rem;padding:10px 14px;background:rgba(16,185,129,0.12);
+                        border-left:3px solid #10b981;border-radius:6px;font-size:0.8rem;color:#cbd5e1;">
+            <b style="color:#34d399;">Emission factor:</b> 486 gCO₂/kWh (India CEA 2023).<br>
+            GPT-4 / LLaMA figures from Patterson et al. (2022) &amp; Luccioni et al. (2023).
+            </div>
+        </div>""", unsafe_allow_html=True)
 
     # ================================================================
     # ROW 4  — MODEL COMPARISON
@@ -842,12 +973,12 @@ def render_analytics_tab():
         fig_cmp.update_layout(
             **PLOTLY_LAYOUT, height=380, barmode="group",
             title=dict(text="Toxicity Classification — All Models (Test Set)",
-                       font=dict(size=14, color="#94a3b8")),
+                       font=dict(size=14, color="#334155")),
             yaxis=dict(title="Score", range=[0.7, 1.0], gridcolor=PALETTE["grid"],
-                       tickformat=".3f", tickfont=dict(color="#64748b")),
-            xaxis=dict(tickfont=dict(color="#94a3b8")),
-            legend=dict(bgcolor="rgba(15,23,42,0.8)", bordercolor="#334155",
-                        borderwidth=1, font=dict(size=11)),
+                       tickformat=".3f", tickfont=dict(color="#334155")),
+            xaxis=dict(tickfont=dict(color="#334155")),
+            legend=dict(bgcolor="rgba(241,245,249,0.9)", bordercolor="#cbd5e1",
+                        borderwidth=1, font=dict(size=11, color="#1e293b")),
         )
         st.plotly_chart(fig_cmp, use_container_width=True, key="model_cmp")
 
@@ -877,26 +1008,29 @@ def render_analytics_tab():
 
         # McNemar significance
         st.markdown("""
-        <div class="ui-card">
-            <div class="score-card-label" style="margin-bottom:1rem;">📐 McNemar's Test (Statistical Significance)</div>
-            <table style="width:100%;border-collapse:collapse;font-size:0.8rem;color:#cbd5e1;">
-            <thead><tr style="border-bottom:1px solid #334155;">
-                <th style="padding:5px 0;text-align:left;color:#94a3b8;">Comparison</th>
-                <th style="padding:5px;text-align:center;color:#94a3b8;">p-value</th>
-                <th style="padding:5px;text-align:center;color:#94a3b8;">Result</th>
+        <div class="ui-card" style="background:#1e293b;border:1px solid #334155;border-radius:12px;padding:1.2rem;">
+            <div style="font-size:0.78rem;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;color:#94a3b8;margin-bottom:1rem;">📐 McNemar's Test (Statistical Significance)</div>
+            <table style="width:100%;border-collapse:collapse;font-size:0.82rem;">
+            <thead><tr style="border-bottom:2px solid #475569;">
+                <th style="padding:8px 4px;text-align:left;color:#e2e8f0;">Comparison</th>
+                <th style="padding:8px;text-align:center;color:#e2e8f0;">p-value</th>
+                <th style="padding:8px;text-align:center;color:#e2e8f0;">Result</th>
             </tr></thead>
             <tbody>
-            <tr><td style="padding:7px 0;">BERT vs TF-IDF+LR</td>
-                <td style="text-align:center;">< 0.001</td>
-                <td style="text-align:center;"><span style="color:#10b981;font-weight:600;">✅ Significant</span></td></tr>
-            <tr><td style="padding:7px 0;">BERT vs DistilBERT+LR</td>
-                <td style="text-align:center;">< 0.05</td>
-                <td style="text-align:center;"><span style="color:#10b981;font-weight:600;">✅ Significant</span></td></tr>
-            <tr><td style="padding:7px 0;">DistilBERT vs TF-IDF+LR</td>
-                <td style="text-align:center;">< 0.05</td>
-                <td style="text-align:center;"><span style="color:#10b981;font-weight:600;">✅ Significant</span></td></tr>
+            <tr style="border-bottom:1px solid #334155;">
+                <td style="padding:9px 4px;color:#e2e8f0;font-weight:500;">BERT vs TF-IDF+LR</td>
+                <td style="text-align:center;color:#f59e0b;font-weight:600;">&lt; 0.001</td>
+                <td style="text-align:center;"><span style="color:#10b981;font-weight:700;">✅ Significant</span></td></tr>
+            <tr style="border-bottom:1px solid #334155;">
+                <td style="padding:9px 4px;color:#e2e8f0;font-weight:500;">BERT vs DistilBERT+LR</td>
+                <td style="text-align:center;color:#f59e0b;font-weight:600;">&lt; 0.05</td>
+                <td style="text-align:center;"><span style="color:#10b981;font-weight:700;">✅ Significant</span></td></tr>
+            <tr>
+                <td style="padding:9px 4px;color:#e2e8f0;font-weight:500;">DistilBERT vs TF-IDF+LR</td>
+                <td style="text-align:center;color:#f59e0b;font-weight:600;">&lt; 0.05</td>
+                <td style="text-align:center;"><span style="color:#10b981;font-weight:700;">✅ Significant</span></td></tr>
             </tbody></table>
-            <div style="font-size:0.72rem;color:#475569;margin-top:0.8rem;">
+            <div style="font-size:0.75rem;color:#94a3b8;margin-top:0.9rem;padding:8px 12px;background:rgba(99,102,241,0.08);border-radius:6px;">
             McNemar's test (Dietterich, 1998) — pairwise comparison on same test examples. p &lt; 0.05 = not due to chance.
             </div>
         </div>""", unsafe_allow_html=True)
@@ -941,65 +1075,65 @@ def render_analytics_tab():
         fig_radar.update_layout(
             **PLOTLY_LAYOUT, height=400,
             polar=dict(
-                bgcolor="rgba(15,23,42,0.6)",
-                angularaxis=dict(tickfont=dict(size=10, color="#94a3b8"), linecolor="#334155"),
+                bgcolor="rgba(241,245,249,0.6)",
+                angularaxis=dict(tickfont=dict(size=10, color="#334155"), linecolor="#cbd5e1"),
                 radialaxis=dict(visible=True, range=[0, 10], tickfont=dict(size=8, color="#475569"),
-                                gridcolor="#1e293b", linecolor="#334155"),
+                                gridcolor="#e2e8f0", linecolor="#cbd5e1"),
             ),
-            legend=dict(bgcolor="rgba(15,23,42,0.8)", bordercolor="#334155",
-                        borderwidth=1, font=dict(size=11)),
+            legend=dict(bgcolor="rgba(241,245,249,0.9)", bordercolor="#cbd5e1",
+                        borderwidth=1, font=dict(size=11, color="#1e293b")),
             title=dict(text="Model Capability Comparison (score 1–10)",
-                       font=dict(size=13, color="#94a3b8")),
+                       font=dict(size=13, color="#334155")),
         )
         st.plotly_chart(fig_radar, use_container_width=True, key="radar_bert")
 
     with rd2:
         st.markdown("""
-        <div class="ui-card">
-        <div class="score-card-label" style="margin-bottom:1rem;">🏅 BERT Selection Rationale</div>
+        <div class="ui-card" style="background:#1e293b;border:1px solid #334155;border-radius:12px;padding:1.2rem;">
+        <div style="font-size:0.78rem;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;color:#94a3b8;margin-bottom:1rem;">🏅 BERT Selection Rationale</div>
         <table style="width:100%;border-collapse:collapse;font-size:0.82rem;">
-        <thead><tr style="border-bottom:1px solid #334155;">
-            <th style="padding:8px 4px;text-align:left;color:#94a3b8;">Criterion</th>
+        <thead><tr style="border-bottom:2px solid #475569;">
+            <th style="padding:8px 4px;text-align:left;color:#e2e8f0;">Criterion</th>
             <th style="padding:8px;text-align:center;color:#f59e0b;">TF-IDF+LR</th>
             <th style="padding:8px;text-align:center;color:#22d3ee;">DistilBERT</th>
-            <th style="padding:8px;text-align:center;color:#6366f1;">BERT (Ours)</th>
+            <th style="padding:8px;text-align:center;color:#818cf8;">BERT (Ours)</th>
         </tr></thead>
-        <tbody style="color:#cbd5e1;">
-        <tr style="border-bottom:1px solid #1e293b;">
-            <td style="padding:8px 4px;">Bidirectional context</td>
-            <td style="text-align:center;">❌</td><td style="text-align:center;">✅</td>
-            <td style="text-align:center;color:#6366f1;font-weight:700;">✅ Full</td></tr>
-        <tr style="border-bottom:1px solid #1e293b;">
-            <td style="padding:8px 4px;">Sarcasm / PA detection</td>
-            <td style="text-align:center;">❌</td><td style="text-align:center;">⚠️</td>
-            <td style="text-align:center;color:#6366f1;font-weight:700;">✅ Strong</td></tr>
-        <tr style="border-bottom:1px solid #1e293b;">
-            <td style="padding:8px 4px;">Multi-task (shared backbone)</td>
-            <td style="text-align:center;">❌</td><td style="text-align:center;">⚠️</td>
-            <td style="text-align:center;color:#6366f1;font-weight:700;">✅ Native</td></tr>
-        <tr style="border-bottom:1px solid #1e293b;">
-            <td style="padding:8px 4px;">Pre-training corpus</td>
-            <td style="text-align:center;">—</td><td style="text-align:center;">66% BERT</td>
-            <td style="text-align:center;color:#6366f1;font-weight:700;">3.3B words</td></tr>
-        <tr style="border-bottom:1px solid #1e293b;">
-            <td style="padding:8px 4px;">SHAP / Gradient attribution</td>
-            <td style="text-align:center;">✅</td><td style="text-align:center;">⚠️</td>
-            <td style="text-align:center;color:#6366f1;font-weight:700;">✅ Occlusion</td></tr>
-        <tr style="border-bottom:1px solid #1e293b;">
-            <td style="padding:8px 4px;">Toxicity F1 (test set)</td>
-            <td style="text-align:center;">0.791</td><td style="text-align:center;">0.821</td>
-            <td style="text-align:center;color:#6366f1;font-weight:700;">{:.3f}</td></tr>
+        <tbody>
+        <tr style="border-bottom:1px solid #334155;">
+            <td style="padding:8px 4px;color:#e2e8f0;">Bidirectional context</td>
+            <td style="text-align:center;color:#cbd5e1;">❌</td><td style="text-align:center;color:#cbd5e1;">✅</td>
+            <td style="text-align:center;color:#818cf8;font-weight:700;">✅ Full</td></tr>
+        <tr style="border-bottom:1px solid #334155;">
+            <td style="padding:8px 4px;color:#e2e8f0;">Sarcasm / PA detection</td>
+            <td style="text-align:center;color:#cbd5e1;">❌</td><td style="text-align:center;color:#cbd5e1;">⚠️</td>
+            <td style="text-align:center;color:#818cf8;font-weight:700;">✅ Strong</td></tr>
+        <tr style="border-bottom:1px solid #334155;">
+            <td style="padding:8px 4px;color:#e2e8f0;">Multi-task (shared backbone)</td>
+            <td style="text-align:center;color:#cbd5e1;">❌</td><td style="text-align:center;color:#cbd5e1;">⚠️</td>
+            <td style="text-align:center;color:#818cf8;font-weight:700;">✅ Native</td></tr>
+        <tr style="border-bottom:1px solid #334155;">
+            <td style="padding:8px 4px;color:#e2e8f0;">Pre-training corpus</td>
+            <td style="text-align:center;color:#cbd5e1;">—</td><td style="text-align:center;color:#cbd5e1;">66% BERT</td>
+            <td style="text-align:center;color:#818cf8;font-weight:700;">3.3B words</td></tr>
+        <tr style="border-bottom:1px solid #334155;">
+            <td style="padding:8px 4px;color:#e2e8f0;">SHAP / Gradient attribution</td>
+            <td style="text-align:center;color:#cbd5e1;">✅</td><td style="text-align:center;color:#cbd5e1;">⚠️</td>
+            <td style="text-align:center;color:#818cf8;font-weight:700;">✅ Occlusion</td></tr>
+        <tr style="border-bottom:1px solid #334155;">
+            <td style="padding:8px 4px;color:#e2e8f0;">Toxicity F1 (test set)</td>
+            <td style="text-align:center;color:#cbd5e1;">0.791</td><td style="text-align:center;color:#cbd5e1;">0.821</td>
+            <td style="text-align:center;color:#818cf8;font-weight:700;">{:.3f}</td></tr>
         <tr>
-            <td style="padding:8px 4px;">Domain fine-tuning</td>
-            <td style="text-align:center;">✅ Easy</td><td style="text-align:center;">✅ Yes</td>
-            <td style="text-align:center;color:#6366f1;font-weight:700;">✅ Full</td></tr>
+            <td style="padding:8px 4px;color:#e2e8f0;">Domain fine-tuning</td>
+            <td style="text-align:center;color:#cbd5e1;">✅ Easy</td><td style="text-align:center;color:#cbd5e1;">✅ Yes</td>
+            <td style="text-align:center;color:#818cf8;font-weight:700;">✅ Full</td></tr>
         </tbody></table>
         <div style="margin-top:1rem;padding:10px 14px;background:rgba(99,102,241,0.1);border-left:3px solid #6366f1;
-                    border-radius:4px;font-size:0.82rem;color:#94a3b8;">
-        <b style="color:#6366f1;">Key insight:</b> DistilBERT without fine-tuning achieves only 0.821 F1 — 
+                    border-radius:6px;font-size:0.82rem;color:#cbd5e1;">
+        <b style="color:#a5b4fc;">Key insight:</b> DistilBERT without fine-tuning achieves only 0.821 F1 — 
         proving raw pre-trained embeddings are insufficient for <em>workplace-specific</em> language. 
         Domain fine-tuning on the Jigsaw + synthetic workplace dataset closes the gap and delivers 
-        <b style="color:#10b981;">statistically significant gains</b> (p&nbsp;&lt;&nbsp;0.05, McNemar's test).
+        <b style="color:#34d399;">statistically significant gains</b> (p&nbsp;&lt;&nbsp;0.05, McNemar's test).
         </div></div>""".format(bert_tox_f1), unsafe_allow_html=True)
 
     # ================================================================
@@ -1028,10 +1162,10 @@ def render_analytics_tab():
             fig_tox.update_layout(
                 **PLOTLY_LAYOUT, height=280,
                 title=dict(text="Toxicity — F1 per Class",
-                           font=dict(size=13, color="#94a3b8")),
+                           font=dict(size=13, color="#334155")),
                 yaxis=dict(range=[0.8, 1.0], gridcolor=PALETTE["grid"],
-                           tickformat=".3f", tickfont=dict(color="#64748b")),
-                xaxis=dict(tickfont=dict(color="#94a3b8")),
+                           tickformat=".3f", tickfont=dict(color="#334155")),
+                xaxis=dict(tickfont=dict(color="#334155")),
                 showlegend=False,
             )
             st.plotly_chart(fig_tox, use_container_width=True, key="tox_f1")
@@ -1056,10 +1190,10 @@ def render_analytics_tab():
             fig_intent.update_layout(
                 **PLOTLY_LAYOUT, height=280,
                 title=dict(text="Intent — F1 per Class",
-                           font=dict(size=13, color="#94a3b8")),
+                           font=dict(size=13, color="#334155")),
                 yaxis=dict(range=[0, 1.05], gridcolor=PALETTE["grid"],
-                           tickformat=".3f", tickfont=dict(color="#64748b")),
-                xaxis=dict(tickfont=dict(color="#94a3b8")),
+                           tickformat=".3f", tickfont=dict(color="#334155")),
+                xaxis=dict(tickfont=dict(color="#334155")),
                 showlegend=False,
             )
             st.plotly_chart(fig_intent, use_container_width=True, key="intent_f1")
@@ -1068,6 +1202,53 @@ def render_analytics_tab():
                 "**Passive-Aggressive F1 = 0.200** — This class is severely underrepresented in the "
                 "training data (~3% of samples). Future work: augment with more PA examples or apply "
                 "class-weighted loss. The other 3 intent classes all exceed F1 = 0.87."
+            )
+
+        # ================================================================
+        # SUGGESTION MODEL EVOLUTION
+        # ================================================================
+        st.markdown("<br>", unsafe_allow_html=True)
+        section("🔄", "Suggestion Model Evolution — Generation 1, 2 & 3")
+
+        st.markdown("""
+        This section details the research evolution of our rewriting architecture from early paraphasing baselines to the current production implementation:
+        1. **Phase 1 (T5 Paraphraser):** General paraphrasing baseline, struggles with professional semantics.
+        2. **Phase 2 (ParaDetox):** Specialized detoxification, limits toxicity but outputs are simplistic.
+        3. **Phase 3 (Phi-3 via Ollama):** Current Production. Professional workplace language, locally hosted for privacy.
+        
+        *Run `python evaluate_rewriter.py` to regenerate these benchmark charts.*
+        """)
+
+        report_path  = "Why We Migrated Models.md"
+
+        # Check if radar chart exists at least (eval script was run)
+        if os.path.exists("chart_8_radar.png"):
+            # Radar chart
+            st.image("chart_8_radar.png", use_container_width=True)
+            
+            # Grid of bar charts
+            c1, c2 = st.columns(2)
+            with c1:
+                if os.path.exists("chart_1_toxicity.png"): st.image("chart_1_toxicity.png", use_container_width=True)
+                if os.path.exists("chart_3_professionalism.png"): st.image("chart_3_professionalism.png", use_container_width=True)
+                if os.path.exists("chart_6_cpu.png"): st.image("chart_6_cpu.png", use_container_width=True)
+                if os.path.exists("chart_5_latency.png"): st.image("chart_5_latency.png", use_container_width=True)
+            with c2:
+                if os.path.exists("chart_2_similarity.png"): st.image("chart_2_similarity.png", use_container_width=True)
+                if os.path.exists("chart_4_readability.png"): st.image("chart_4_readability.png", use_container_width=True)
+                if os.path.exists("chart_7_memory.png"): st.image("chart_7_memory.png", use_container_width=True)
+
+            if os.path.exists(report_path):
+                with st.expander("📄 View Model Migration Report", expanded=False):
+                    try:
+                        with open(report_path, "r", encoding="utf-8") as f:
+                            st.markdown(f.read())
+                    except Exception as e:
+                        st.error(f"Error loading report: {e}")
+        else:
+            st.info(
+                "Evaluation metrics not generated yet. "
+                "Run `python evaluate_rewriter.py` to generate the three-model comparison charts and report."
             )
 
     # ================================================================

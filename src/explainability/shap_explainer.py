@@ -191,8 +191,8 @@ class SHAPExplainer:
         # sleeping, ghost, snake, rat, etc.) — these cause false positives
         # on perfectly innocent sentences.
         toxic_keywords = {
-            "stupid": 0.5, "idiot": 0.5, "fat": 0.45, "ugly": 0.45,
-            "dumb": 0.4, "loser": 0.4, "pathetic": 0.4, "moron": 0.5,
+            "stupid": 0.5, "stuipd": 0.5, "idiot": 0.5, "idoit": 0.5, "fat": 0.45, "ugly": 0.45,
+            "dumb": 0.4, "loser": 0.4, "looser": 0.4, "pathetic": 0.4, "moron": 0.5, "moran": 0.5,
             "incompetent": 0.4, "useless": 0.4, "terrible": 0.25,
             "horrible": 0.25, "worst": 0.2, "trash": 0.4, "clown": 0.35,
             "fool": 0.35, "hate": 0.25, "disgusting": 0.4,
@@ -383,8 +383,9 @@ class SHAPExplainer:
                 color = "rgb(255,255,255)"
 
             html_parts.append(
-                f'<span style="background-color:{color}; padding:3px 6px; '
-                f'margin:2px; border-radius:4px; display:inline-block;">'
+                f'<span style="background-color:{color}; color:#0f1117; padding:4px 8px; '
+                f'margin:4px; border-radius:6px; display:inline-block; font-weight:500; '
+                f'box-shadow: 0 1px 2px rgba(0,0,0,0.05); border: 1px solid rgba(0,0,0,0.05);">'
                 f'{token}</span>'
             )
 
@@ -478,8 +479,8 @@ class SHAPExplainer:
         """Simple keyword-based fallback when gradient method fails."""
         # Only unambiguously toxic/insulting words — no common English words
         toxic_keywords = {
-            "stupid": 0.9, "idiot": 0.95, "fat": 0.7, "ugly": 0.7,
-            "dumb": 0.8, "loser": 0.85, "pathetic": 0.9, "moron": 0.9,
+            "stupid": 0.9, "stuipd": 0.9, "idiot": 0.95, "idoit": 0.95, "fat": 0.7, "ugly": 0.7,
+            "dumb": 0.8, "loser": 0.85, "looser": 0.85, "pathetic": 0.9, "moron": 0.9, "moran": 0.9,
             "incompetent": 0.8, "useless": 0.75, "terrible": 0.55,
             "horrible": 0.55, "worst": 0.45, "trash": 0.85, "clown": 0.65,
             "fool": 0.65, "hate": 0.55, "disgusting": 0.8,

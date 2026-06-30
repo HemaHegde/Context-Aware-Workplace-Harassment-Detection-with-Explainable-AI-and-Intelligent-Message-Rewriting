@@ -4,6 +4,9 @@ Measures model size, inference latency, and CPU utilization to estimate energy c
 """
 
 import os
+os.environ["CURL_CA_BUNDLE"] = ""
+os.environ["REQUESTS_CA_BUNDLE"] = ""
+
 import sys
 import time
 import statistics

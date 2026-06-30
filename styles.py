@@ -329,7 +329,7 @@ def get_css(dark_mode: bool = False) -> str:
     .token-chip {{
         display: inline-flex;
         align-items: center;
-        gap: 0.3rem;
+        gap: 0.45rem;
         padding: 0.35rem 0.7rem;
         border-radius: 8px;
         font-size: 0.82rem;
@@ -350,6 +350,24 @@ def get_css(dark_mode: bool = False) -> str:
         background: rgba(148,163,184,0.15);
         color: #94a3b8;
         border: 1px solid rgba(148,163,184,0.25);
+    }}
+    .chip-dot {{
+        display: inline-block;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        flex-shrink: 0;
+    }}
+    .dot-toxic {{
+        background: #ef4444;
+        box-shadow: 0 0 4px rgba(239,68,68,0.5);
+    }}
+    .dot-safe {{
+        background: #10b981;
+        box-shadow: 0 0 4px rgba(16,185,129,0.5);
+    }}
+    .dot-neutral {{
+        background: #94a3b8;
     }}
 
     /* Footer */

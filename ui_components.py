@@ -117,17 +117,17 @@ def top_features_html(features) -> str:
         if abs(value) < 0.01:
             chips.append(
                 f'<span class="token-chip token-chip-neutral">'
-                f'&#x26AA; {token} <small>({value:+.3f})</small></span>'
+                f'<span class="chip-dot dot-neutral"></span>{token} <small>({value:+.3f})</small></span>'
             )
         elif value > 0:
             chips.append(
                 f'<span class="token-chip token-chip-toxic">'
-                f'&#x1F534; {token} <small>({value:+.3f})</small></span>'
+                f'<span class="chip-dot dot-toxic"></span>{token} <small>({value:+.3f})</small></span>'
             )
         else:
             chips.append(
                 f'<span class="token-chip token-chip-safe">'
-                f'&#x1F7E2; {token} <small>({value:+.3f})</small></span>'
+                f'<span class="chip-dot dot-safe"></span>{token} <small>({value:+.3f})</small></span>'
             )
     return '<div style="margin-top:0.8rem;">' + " ".join(chips) + "</div>"
 
@@ -137,6 +137,6 @@ def shap_legend_html() -> str:
     <div class="shap-legend">
       <span><span class="legend-dot" style="background:#ef4444;"></span> Toxic contribution</span>
       <span><span class="legend-dot" style="background:#10b981;"></span> Safe contribution</span>
-      <span><span class="legend-dot" style="background:#e2e8f0;"></span> Neutral</span>
+      <span><span class="legend-dot" style="background:#94a3b8;"></span> Neutral</span>
     </div>
     """
