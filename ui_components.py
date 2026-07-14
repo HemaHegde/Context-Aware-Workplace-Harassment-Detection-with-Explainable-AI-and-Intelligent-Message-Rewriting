@@ -114,7 +114,8 @@ def top_features_html(features) -> str:
         return ""
     chips = []
     for token, value in features[:8]:
-        if abs(value) < 0.01:
+        if abs(value) < 0.05:
+            # Small values (including all-zero safe sentences) → neutral grey
             chips.append(
                 f'<span class="token-chip token-chip-neutral">'
                 f'<span class="chip-dot dot-neutral"></span>{token} <small>({value:+.3f})</small></span>'

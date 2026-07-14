@@ -281,7 +281,7 @@ class SHAPExplainer:
         # ---------------------------------------------------
         # Guard: Only apply boosts when base_score indicates real risk.
         # This prevents neutral/safe sentences from having words lit up red.
-        apply_toxic_boost = base_score >= 0.25
+        apply_toxic_boost = base_score >= 0.35
         apply_sarcasm_boost = base_score >= 0.3 and intent_label in ["sarcasm", "passive_aggressive"]
 
         for idx, tok in enumerate(merged_tokens):
@@ -311,14 +311,22 @@ class SHAPExplainer:
                 merged_importance[idx] = imp
 
         signed_values = np.array(merged_importance)
-        
-        # Scale values slightly to make them look nice on UI
-        max_abs = np.max(np.abs(signed_values))
-        if max_abs > 0:
-            signed_values = signed_values / max_abs
-            # Scale by base_score to reflect overall risk magnitude
-            # (Scale by base_score directly so low-risk sentences have small scores)
-            signed_values = signed_values * base_score
+
+        # -------------------------------------------------------
+        # SAFE SENTENCE GUARD: if the overall score is below the
+        # warn threshold, the sentence is considered safe and no
+        # token should appear red (toxic). Zero everything out so
+        # the UI shows all tokens as neutral.
+        # -------------------------------------------------------
+        if base_score < 0.3:
+            signed_values = np.zeros_like(signed_values)
+        else:
+            # Scale values slightly to make them look nice on UI
+            max_abs = np.max(np.abs(signed_values))
+            if max_abs > 0:
+                signed_values = signed_values / max_abs
+                # Scale by base_score to reflect overall risk magnitude
+                signed_values = signed_values * base_score
 
         # ---------------------------------------------------
         # TOP FEATURES
@@ -354,11 +362,11 @@ class SHAPExplainer:
             max_abs = 1.0
 
         # Scale intensity based on the base_score (risk level)
-        # If the score is below the warn threshold (0.3), scale down colors to white
+        # If the score is below the warn threshold (0.3), force all tokens white
         score_scale = 1.0
         if base_score is not None:
             if base_score < 0.3:
-                score_scale = base_score / 0.3
+                score_scale = 0.0  # All tokens render white — sentence is safe
             else:
                 score_scale = 1.0
 
